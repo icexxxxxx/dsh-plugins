@@ -662,6 +662,9 @@ window.__ModuleLoader__.load({
           if (first === null) first = turn
           const box = row.getBoundingClientRect()
           if (box.height > 0 && box.top <= line) current = turn
+          // Rows are in document order: once a visible row sits below the line,
+          // every later row does too — no need to measure the rest of them.
+          else if (box.height > 0 && box.top > line) break
         }
         const next = current === null ? first : current
         setActive(function (previous) {
@@ -1330,6 +1333,18 @@ window.__ModuleLoader__.load({
     function installEditBubbles(sessionId, t) {
       if (typeof document === 'undefined' || document.body === null) return function () {}
       const marks = new Map()
+      /**
+       * turn -> { row, wrap }. The sent turns are tiny (one per user turn) and the
+       * host windows the transcript, so a cache keeps the steady-state pass — every
+       * streamed token and every resize frame calls `decorate()` — from re-querying
+       * each row. Entries are dropped when their row leaves the DOM.
+       */
+      const decorated = new Map()
+      let marksVersion = 0
+      let syncedVersion = -1
+      let decoratedCount = -1
+      let lastResizeAt = 0
+      let settleTimer = 0
       let disposed = false
       let frame = 0
       let overlay = null
@@ -1351,12 +1366,19 @@ window.__ModuleLoader__.load({
       /** Keep the badge in sync with the marker map (a turn can be edited twice). */
       function syncBadge(wrap, turn) {
         const previous = wrap.querySelector('.icex-edit-badge')
-        if (previous !== null) previous.remove()
         const childId = marks.get(turn)
-        if (typeof childId !== 'string') return
+        if (typeof childId !== 'string') {
+          if (previous !== null) previous.remove()
+          return
+        }
+        // Rebuilding the badge is DOM churn on every pass; the marker only moves
+        // when a branch is created, and the text/icon never vary.
+        if (previous !== null && previous.getAttribute('data-child-id') === childId) return
+        if (previous !== null) previous.remove()
         const badge = document.createElement('button')
         badge.type = 'button'
         badge.className = 'icex-edit-badge'
+        badge.setAttribute('data-child-id', childId)
         badge.textContent = t('edit.branchBadge')
         badge.title = t('edit.openBranch')
         badge.addEventListener('click', function () {
@@ -1388,6 +1410,18 @@ window.__ModuleLoader__.load({
         const area = findScroller()
         if (area === null) return
         const rows = area.querySelectorAll('[data-chat-flow-kind="user"][data-chat-turn]')
+        // Steady state (a streamed token, a resize frame, a scroll): nothing is
+        // added, no marker moved, and every cached wrap is still mounted — so the
+        // whole per-row query pass can be skipped. A windowed transcript that swaps
+        // a row inside out keeps `rows.length` equal, so a disconnected wrap still
+        // forces the full pass below.
+        if (marksVersion === syncedVersion && rows.length === decoratedCount) {
+          let alive = true
+          for (const entry of decorated.values()) {
+            if (entry.wrap.isConnected !== true) { alive = false; break }
+          }
+          if (alive) return
+        }
         const seen = new Set()
         for (let index = 0; index < rows.length; index += 1) {
           const row = rows[index]
@@ -1398,21 +1432,50 @@ window.__ModuleLoader__.load({
           const slot = actionsSlot(row, bubble)
           if (slot === null) continue
           seen.add(turn)
-          const existing = row.querySelector('.' + EDIT_WRAP)
-          if (existing !== null) {
-            syncBadge(existing, turn)
+          const cached = decorated.get(turn)
+          if (cached !== undefined && cached.row === row && cached.wrap.isConnected === true) {
+            syncBadge(cached.wrap, turn)
             continue
           }
-          buildWrap(turn, row, bubble, slot)
+          const existing = cached !== undefined && cached.wrap.isConnected === true
+            ? cached.wrap
+            : row.querySelector('.' + EDIT_WRAP)
+          if (existing !== null) {
+            syncBadge(existing, turn)
+            decorated.set(turn, { row: row, wrap: existing })
+            continue
+          }
+          const wrap = buildWrap(turn, row, bubble, slot)
+          if (wrap != null) decorated.set(turn, { row: row, wrap: wrap })
         }
+        for (const turn of Array.from(decorated.keys())) {
+          if (!seen.has(turn)) decorated.delete(turn)
+        }
+        decoratedCount = rows.length
+        syncedVersion = marksVersion
       }
 
       function schedule() {
-        if (frame !== 0 || disposed) return
+        if (frame !== 0 || settleTimer !== 0 || disposed) return
+        // A live resize fires one frame after another; decorating mid-drag only
+        // makes the drag heavier. Wait until the window has settled.
+        const settle = Math.max(0, 320 - (Date.now() - lastResizeAt))
+        if (settle > 0) {
+          settleTimer = setTimeout(function () {
+            settleTimer = 0
+            schedule()
+          }, settle)
+          return
+        }
         frame = requestAnimationFrame(function () {
           frame = 0
           decorate()
         })
+      }
+
+      function onWindowResize() {
+        lastResizeAt = Date.now()
+        schedule()
       }
 
       function closeOverlay() {
@@ -1547,6 +1610,7 @@ window.__ModuleLoader__.load({
           if (disposed) return
           if (reply !== null && reply.ok === true && typeof reply.sessionId === 'string') {
             marks.set(turn, reply.sessionId)
+            marksVersion += 1
             closeOverlay()
             decorate()
             showBranchToast(t('edit.toast'), t('edit.back'), function () {
@@ -1612,6 +1676,7 @@ window.__ModuleLoader__.load({
             marks.set(item.turn, item.childId)
           }
         }
+        marksVersion += 1
         decorate()
       }).catch(function () {
         // An older Host half has no marker route; editing still works.
@@ -1637,17 +1702,23 @@ window.__ModuleLoader__.load({
             }
           }
         })
-        observer.observe(document.body, { childList: true, subtree: true })
+        // The transcript scroller rather than the whole body: every unrelated
+        // insert elsewhere in the shell (rail badges, panels, toasts) used to wake
+        // this observer during streaming.
+        const scope = findScroller()
+        observer.observe(scope !== null ? scope : document.body, { childList: true, subtree: true })
       }
-      window.addEventListener('resize', schedule)
+      window.addEventListener('resize', onWindowResize)
       decorate()
 
       return function () {
         disposed = true
         if (frame !== 0) cancelAnimationFrame(frame)
+        if (settleTimer !== 0) clearTimeout(settleTimer)
         if (observer !== null) observer.disconnect()
-        window.removeEventListener('resize', schedule)
+        window.removeEventListener('resize', onWindowResize)
         closeOverlay()
+        decorated.clear()
         const wraps = document.querySelectorAll('.' + EDIT_WRAP)
         for (let index = 0; index < wraps.length; index += 1) wraps[index].remove()
         const rows = document.querySelectorAll('.icex-edit-row')
